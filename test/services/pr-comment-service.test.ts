@@ -266,6 +266,38 @@ describe("createPRReviewComments — integration", () => {
     expect(octokit.rest.pulls.deleteReviewComment).not.toHaveBeenCalled();
   });
 
+  it("posts one combined suggestion block for several fixes on the same line", async () => {
+    const lineText = "This document have alot of issue.";
+    const fixAt = (text: string, suggestion: string) =>
+      buildAnalysisIssue({
+        line: 3,
+        column: lineText.indexOf(text),
+        lineText,
+        issue: buildIssue({
+          position: { start: 0, end: text.length, text },
+          suggestion,
+        }),
+      });
+    const octokit = makeOctokit();
+    const { payload } = commentData(octokit, [
+      buildAnalysisResult({
+        filePath: "README.md",
+        issues: [fixAt("have", "has"), fixAt("alot", "a lot")],
+      }),
+    ]);
+    await createPRReviewComments(
+      octokit as unknown as Parameters<typeof createPRReviewComments>[0],
+      payload,
+    );
+    const call = octokit.rest.pulls.createReview.mock.calls[0]?.[0] as
+      { comments?: { body: string }[] } | undefined;
+    const body = call?.comments?.[0].body ?? "";
+    expect(body.match(/```suggestion/g)).toHaveLength(1);
+    expect(body).toContain("**Suggested change (2 fixes):**");
+    expect(body).toContain("```suggestion\nThis document has a lot of issue.\n```");
+    expect(body.match(/included in the suggested change below/g)).toHaveLength(2);
+  });
+
   it("deletes stale tagged comments when the underlying issue is gone", async () => {
     const octokit = makeOctokit();
     octokit.rest.pulls.listReviewComments.mockResolvedValueOnce({
