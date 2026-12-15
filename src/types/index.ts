@@ -26,22 +26,78 @@ export type IssueSeverity = "high" | "medium" | "low";
 export type RiskLevel = "high" | "medium" | "low" | "none";
 export type StyleAgentMode = "enabled" | "enabled_terminology" | "disabled";
 
-export interface AgentRunRequest {
+/** Style agent batch types (`/style-agent/batch`) */
+
+export type BatchStatus = "running" | "completed" | "cancelled";
+export type BatchItemStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
+export type BatchItemErrorCategory = "input" | "processing";
+export type BatchCancelReason = "user" | "expired";
+
+export interface BatchItemRequest {
   text: string;
   document_name?: string;
   document_ref?: string;
   style_guide_id?: string;
 }
 
-export interface AgentRunResponse {
+/** Body of both the create and the append request. */
+export interface BatchItemsRequest {
+  items: BatchItemRequest[];
+  defaults?: { style_guide_id?: string };
+}
+
+export interface BatchItemResponse {
+  item_id: string;
+  document_ref?: string | null;
   workflow_id: string;
-  request_id?: string | null;
+  status: BatchItemStatus;
+  error_category?: BatchItemErrorCategory | null;
+}
+
+/** 202 body of the create and the append request. */
+export interface BatchAcceptedResponse {
+  batch_id: string;
+  status: BatchStatus;
+  item_count: number;
+  created_at: string;
+  expires_at?: string | null;
+  items: BatchItemResponse[];
+}
+
+export interface BatchCounts {
+  total: number;
+  pending: number;
+  running: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+}
+
+/** Live report of a batch. `items` is one page; results are not included and
+ * are fetched per document by `workflow_id`. */
+export interface BatchReportResponse {
+  batch_id: string;
+  status: BatchStatus;
+  sealed: boolean;
+  created_at: string;
+  updated_at: string;
+  expires_at?: string | null;
+  cancel_reason?: BatchCancelReason | null;
+  item_count: number;
+  counts: BatchCounts;
+  items: BatchItemResponse[];
+}
+
+/** Status and result of one document's check
+ * (`GET /style-agent/workflows/{workflow_id}`). */
+export interface WorkflowStatusResponse {
+  workflow_id: string;
   status: WorkflowStatus;
   document_ref?: string | null;
+  batch_id?: string | null;
   result?: StyleAgentResult | null;
   started_at: string;
   completed_at?: string | null;
-  duration_seconds?: number | null;
 }
 
 export interface StyleAgentResult {
@@ -163,7 +219,7 @@ export interface ActionConfig {
   addReviewComments: boolean;
   strictMode: boolean;
   /** When true, the action performs the full analysis (config fetch,
-   * style guide resolution, /run, polling) and produces the same outputs JSON,
+   * style guide resolution, batch submission, polling) and produces the same outputs JSON,
    * but skips every write to GitHub: no PR comments, no inline reviews,
    * no commit status, no job summary. The rendered markdown is still
    * emitted to the run log so the result is observable. Useful for

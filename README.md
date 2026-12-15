@@ -53,6 +53,11 @@ anything; otherwise pass `style_guide: <id or display name>`.
 - **Markdown**: `.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`
 - **Text**: `.text`, `.txt`
 
+Each run sends its files to the style agent as one batch. A file that is empty
+or longer than 100,000 characters is skipped with a warning, because the style
+agent does not check documents outside those limits. A skipped file counts as
+not analyzed for [strict mode](#strict-mode).
+
 ## Usage
 
 ### Basic usage
@@ -285,7 +290,7 @@ spamming a 20-file analysis result.
 ## Dry-run mode
 
 `dry_run: true` runs the full analysis pipeline (config fetch, style guide
-resolution, `/run`, polling, response parsing) and still populates
+resolution, batch submission, polling, response parsing) and still populates
 `outputs.results` with the full per-file JSON, but **skips every write to
 GitHub**: no PR comment, no inline review comments, no commit status, no
 job summary. The rendered markdown that _would_ have been posted is logged

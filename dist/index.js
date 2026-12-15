@@ -32,9 +32,9 @@ import require$$1$5 from 'node:dns';
 import require$$5$3 from 'string_decoder';
 import 'child_process';
 import 'timers';
+import { randomUUID, createHash } from 'node:crypto';
 import * as fs$1 from 'node:fs/promises';
 import * as path from 'node:path';
-import { createHash } from 'node:crypto';
 
 // We use any as a valid input type
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -87663,14 +87663,26 @@ const SUPPORTED_EXTENSIONS = [
 ];
 const API_BASE_URL = "https://api.markup.ai/";
 const INTEGRATION_ID = "markupai-content-guardian-action";
-/** Style agent ID — stable platform identifier, not customer-scoped. */
-const STYLE_AGENT_ID = "ag_vYCPHsSQnnJj";
-/** Workflow polling */
+/** Limits of the style agent batch API (`POST /style-agent/batch`). */
+const BATCH_LIMITS = {
+    /** Documents accepted by one create or append request. */
+    ITEMS_PER_REQUEST: 20,
+    /** Documents one batch holds before it seals. */
+    ITEMS_PER_BATCH: 5_100,
+    /** Longest `text` of one document, in Unicode code points. */
+    TEXT_LENGTH: 100_000,
+    /** Longest `document_ref` of one document. */
+    DOCUMENT_REF_LENGTH: 512,
+    /** Most items one page of the batch report returns. */
+    REPORT_PAGE_SIZE: 100,
+};
+/** How often the batch report is polled. */
 const POLL_INTERVAL_MS = 2_000;
-const POLL_TIMEOUT_MS = 300_000;
-/** Files analyzed concurrently. Kept low because the style agent's `/run`
- * endpoint is rate limited (10 RPM by default). */
-const MAX_CONCURRENT_FILES = 3;
+/** A batch whose counts have not changed for this long is cancelled, and the
+ * documents it finished are kept. */
+const BATCH_STALL_TIMEOUT_MS = 300_000;
+/** Results fetched concurrently once a batch has finished. */
+const MAX_CONCURRENT_RESULT_FETCHES = 5;
 /** Hard cap on the number of inline review comments the action will post on
  * one PR run. Above this, the PR summary surfaces a "N more" indicator. */
 const MAX_INLINE_REVIEW_COMMENTS = 50;
@@ -87799,11 +87811,11 @@ function logConfiguration(config) {
 }
 
 /**
- * Direct client for the Markup AI agentic API.
+ * Direct client for the Markup AI API.
  *
- * Replaces `@markupai/toolkit`. Calls `https://api.markup.ai/` via `fetch`,
- * runs the style agent (workflow id ag_vYCPHsSQnnJj) and polls workflow
- * status until terminal.
+ * Replaces `@markupai/toolkit`. Calls `https://api.markup.ai/` via `fetch`:
+ * the style agent's config and style guides, its batch endpoints
+ * (`/style-agent/batch`), and the per-document workflow result.
  */
 class MarkupApiError extends Error {
     status;
@@ -87846,6 +87858,7 @@ function extractMessage(body, fallback) {
 async function request(apiKey, options) {
     const url = buildUrl(options.path, options.query);
     const headers = {
+        ...options.headers,
         Authorization: `Bearer ${apiKey}`,
         "x-integration-id": INTEGRATION_ID,
         Accept: "application/json",
@@ -87996,39 +88009,56 @@ async function listStyleGuides(apiKey) {
     }
     return styleGuides.filter((sg) => sg.enabled);
 }
-async function runStyleAgent(apiKey, body) {
+/**
+ * Create a batch from up to 20 documents and start checking them. The
+ * `Idempotency-Key` makes the retry in `requestWithRetry` safe: the same key
+ * and payload replay the original 202 instead of creating a second batch.
+ */
+async function createStyleAgentBatch(apiKey, body, idempotencyKey) {
     return requestWithRetry(apiKey, {
         method: "POST",
-        path: `agents/${STYLE_AGENT_ID}/run`,
-        query: { wait: false },
+        path: "style-agent/batch",
+        headers: { "Idempotency-Key": idempotencyKey },
         body,
     });
 }
-async function getWorkflowStatus(apiKey, workflowId) {
+/**
+ * Append up to 20 more documents to a batch that is still processing.
+ * Rejected with 409 once the batch is sealed.
+ */
+async function appendStyleAgentBatchItems(apiKey, batchId, body, idempotencyKey) {
     return requestWithRetry(apiKey, {
-        method: "GET",
-        path: `agents/workflows/${encodeURIComponent(workflowId)}`,
+        method: "POST",
+        path: `style-agent/batch/${encodeURIComponent(batchId)}/items`,
+        headers: { "Idempotency-Key": idempotencyKey },
+        body,
     });
 }
-const TERMINAL_STATUSES = new Set([
-    "completed",
-    "failed",
-    "timed_out",
-    "cancelled",
-]);
-async function pollUntilDone(apiKey, workflowId, { intervalMs = POLL_INTERVAL_MS, timeoutMs = POLL_TIMEOUT_MS } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-        const status = await getWorkflowStatus(apiKey, workflowId);
-        if (TERMINAL_STATUSES.has(status.status)) {
-            return status;
-        }
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-            throw new Error(`Workflow ${workflowId} polling timed out after ${timeoutMs.toString()}ms`);
-        }
-        await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
-    }
+/** Live report of a batch: status, counts, and one page of its items. */
+async function getStyleAgentBatch(apiKey, batchId, { itemLimit, itemOffset = 0 }) {
+    return requestWithRetry(apiKey, {
+        method: "GET",
+        path: `style-agent/batch/${encodeURIComponent(batchId)}`,
+        query: { item_limit: itemLimit, item_offset: itemOffset },
+    });
+}
+/**
+ * Cancel a batch. Documents that already finished keep their results.
+ * Rejected with 409 when every document has already finished.
+ */
+async function cancelStyleAgentBatch(apiKey, batchId) {
+    return requestWithRetry(apiKey, {
+        method: "POST",
+        path: `style-agent/batch/${encodeURIComponent(batchId)}/cancel`,
+        query: { item_limit: 1 },
+    });
+}
+/** Status and result of one document's check. */
+async function getStyleAgentWorkflow(apiKey, workflowId) {
+    return requestWithRetry(apiKey, {
+        method: "GET",
+        path: `style-agent/workflows/${encodeURIComponent(workflowId)}`,
+    });
 }
 function isFatalApiError(error) {
     if (!(error instanceof MarkupApiError)) {
@@ -88221,9 +88251,10 @@ class Semaphore {
 /**
  * Style-agent analysis orchestration.
  *
- * For each file: read content, POST `/agents/<style_agent>/run`, poll the
- * workflow until terminal, and map the response into our `AnalysisResult`
- * shape. Files are processed with a concurrency cap to avoid hammering the API.
+ * Files are sent to the style agent batch API in requests of up to 20
+ * documents. The batch report is polled until the batch stops running, then
+ * each completed document's result is fetched by workflow id and mapped into
+ * our `AnalysisResult` shape.
  */
 function buildAnalysisIssues(content, issues) {
     if (!issues || issues.length === 0)
@@ -88254,84 +88285,347 @@ function toAnalysisResult(filePath, content, response) {
         timestamp: new Date().toISOString(),
     };
 }
+function exceedsTextLimit(content) {
+    const limit = BATCH_LIMITS.TEXT_LENGTH;
+    // `length` counts UTF-16 code units and the API counts code points. A code
+    // point is one or two units, so only the range in between needs counting.
+    if (content.length <= limit)
+        return false;
+    if (content.length > limit * 2)
+        return true;
+    return Array.from(content).length > limit;
+}
 /**
- * Run the style agent against a single file's content. Returns `null` on
- * non-fatal failure (timeout, per-file workflow failure). Throws on fatal
- * errors (401/403/5xx) so the caller can abort the whole run.
+ * Read one file and check it against the limits of a batch item. One invalid
+ * item makes the API reject its whole request, so a file the API cannot take
+ * is skipped here with a warning instead of being sent.
  */
-async function analyzeFile(apiKey, filePath, content, options) {
-    try {
-        info(`🔍 Submitting ${filePath}`);
-        const submission = await runStyleAgent(apiKey, {
+async function readDocument(filePath, readFileContent) {
+    if (filePath.length > BATCH_LIMITS.DOCUMENT_REF_LENGTH) {
+        warning(`Skipping ${filePath}: its path is longer than ${BATCH_LIMITS.DOCUMENT_REF_LENGTH.toString()} characters`);
+        return null;
+    }
+    const content = await readFileContent(filePath);
+    if (content === null)
+        return null;
+    if (content.length === 0) {
+        warning(`Skipping ${filePath}: the file is empty`);
+        return null;
+    }
+    if (exceedsTextLimit(content)) {
+        warning(`Skipping ${filePath}: it is longer than ${BATCH_LIMITS.TEXT_LENGTH.toString()} characters, the most the style agent checks in one document`);
+        return null;
+    }
+    return { filePath, content };
+}
+/**
+ * Send one request of documents: appended to the newest batch while it takes
+ * more, otherwise as a new batch. A batch seals once it holds 5,100
+ * documents, once every document in it has finished, or when it is cancelled
+ * or expires; an append to a sealed batch is rejected with 409.
+ */
+async function sendDocuments(run, documents) {
+    const body = {
+        items: documents.map(({ filePath, content }) => ({
             text: content,
             document_name: getFileBasename(filePath),
             document_ref: filePath,
-            style_guide_id: options.styleGuideId,
-        });
-        info(`⏳ Polling workflow ${submission.workflow_id} for ${filePath}`);
-        const finalState = await pollUntilDone(apiKey, submission.workflow_id);
-        if (finalState.status !== "completed") {
-            error(`Workflow for ${filePath} ended with status: ${finalState.status}`);
-            return null;
+        })),
+        defaults: { style_guide_id: run.options.styleGuideId },
+    };
+    const current = run.batches.at(-1);
+    if (current &&
+        !current.sealed &&
+        current.itemCount + documents.length <= BATCH_LIMITS.ITEMS_PER_BATCH) {
+        try {
+            await appendStyleAgentBatchItems(run.apiKey, current.batchId, body, randomUUID());
+            current.itemCount += documents.length;
+            return;
         }
-        return toAnalysisResult(filePath, content, finalState);
+        catch (error) {
+            if (!(error instanceof MarkupApiError && error.status === 409))
+                throw error;
+            current.sealed = true;
+            info(`Batch ${current.batchId} takes no more documents; starting a new batch`);
+        }
+    }
+    const accepted = await createStyleAgentBatch(run.apiKey, body, randomUUID());
+    run.batches.push({
+        batchId: accepted.batch_id,
+        itemCount: documents.length,
+        sealed: false,
+        running: true,
+    });
+    const expiry = accepted.expires_at ? ` (expires ${accepted.expires_at})` : "";
+    info(`📦 Created batch ${accepted.batch_id}${expiry}`);
+}
+/**
+ * Submit one request of documents. A request the API rejects as too large
+ * (413) or as holding an invalid item (422) is split in half and retried,
+ * down to a single document, so one bad file costs only itself. Other
+ * non-fatal failures drop the request's files; fatal ones (401/403/5xx)
+ * abort the run.
+ */
+async function submitDocuments(run, documents) {
+    try {
+        await sendDocuments(run, documents);
+        for (const { filePath } of documents)
+            run.submitted.add(filePath);
     }
     catch (error$1) {
-        error(`Failed to analyze ${filePath}: ${String(error$1)}`);
-        if (error$1 instanceof MarkupApiError && isFatalApiError(error$1)) {
+        if (isFatalApiError(error$1))
             throw error$1;
+        const rejected = error$1 instanceof MarkupApiError && (error$1.status === 413 || error$1.status === 422);
+        if (rejected && documents.length > 1) {
+            const middle = Math.ceil(documents.length / 2);
+            await submitDocuments(run, documents.slice(0, middle));
+            await submitDocuments(run, documents.slice(middle));
+            return;
         }
+        for (const { filePath } of documents) {
+            error(`Failed to submit ${filePath}: ${String(error$1)}`);
+        }
+    }
+}
+/**
+ * Read the files and submit them in requests of up to 20. Files are read as
+ * their request fills, so at most one request's worth of content is held.
+ */
+async function submitFiles(run, files) {
+    let documents = [];
+    for (const filePath of files) {
+        const document = await readDocument(filePath, run.readFileContent);
+        if (document === null)
+            continue;
+        documents.push(document);
+        if (documents.length === BATCH_LIMITS.ITEMS_PER_REQUEST) {
+            await submitDocuments(run, documents);
+            documents = [];
+        }
+    }
+    if (documents.length > 0)
+        await submitDocuments(run, documents);
+}
+function describeProgress(counts) {
+    const finished = counts.completed + counts.failed + counts.cancelled;
+    return [
+        `${finished.toString()}/${counts.total.toString()} finished`,
+        `${counts.running.toString()} running`,
+        `${counts.pending.toString()} pending`,
+        `${counts.failed.toString()} failed`,
+    ].join(", ");
+}
+/** A failed poll worth another try: a server error, a rate limit, or a
+ * network error. */
+function isTransientPollError(error) {
+    if (error instanceof MarkupApiError)
+        return error.status >= 500 || error.status === 429;
+    return true;
+}
+/** Cancel a batch, best effort: a failure to cancel is logged, never thrown. */
+async function cancelBatch(apiKey, batch) {
+    batch.running = false;
+    try {
+        await cancelStyleAgentBatch(apiKey, batch.batchId);
+        info(`🛑 Cancelled batch ${batch.batchId}`);
+    }
+    catch (error) {
+        // 409: every document had already finished, so there was nothing to cancel.
+        if (error instanceof MarkupApiError && error.status === 409)
+            return;
+        warning(`Could not cancel batch ${batch.batchId}: ${String(error)}`);
+    }
+}
+async function cancelRunningBatches(run) {
+    await Promise.all(run.batches.filter((batch) => batch.running).map((batch) => cancelBatch(run.apiKey, batch)));
+}
+/**
+ * Poll the batch report until the batch stops running. Only the counts are
+ * read (one item per page), so a poll is one request whatever the size of the
+ * batch. A batch whose counts stop changing for `BATCH_STALL_TIMEOUT_MS` is
+ * cancelled; what it finished is still collected. Transient poll failures are
+ * retried inside that same window, so one blip does not discard the batch.
+ */
+async function waitForBatch(run, batch) {
+    let lastProgress = "";
+    let lastProgressAt = Date.now();
+    for (;;) {
+        try {
+            const report = await getStyleAgentBatch(run.apiKey, batch.batchId, { itemLimit: 1 });
+            const progress = describeProgress(report.counts);
+            if (report.status !== "running") {
+                batch.running = false;
+                const reason = report.cancel_reason ? ` (${report.cancel_reason})` : "";
+                info(`Batch ${batch.batchId} ${report.status}${reason}: ${progress}`);
+                return;
+            }
+            if (progress !== lastProgress) {
+                lastProgress = progress;
+                lastProgressAt = Date.now();
+                info(`⏳ Batch ${batch.batchId}: ${progress}`);
+            }
+        }
+        catch (error) {
+            if (!isTransientPollError(error))
+                throw error;
+            warning(`Could not read batch ${batch.batchId}; retrying: ${String(error)}`);
+        }
+        if (Date.now() - lastProgressAt >= BATCH_STALL_TIMEOUT_MS) {
+            const minutes = Math.round(BATCH_STALL_TIMEOUT_MS / 60_000);
+            error(`Batch ${batch.batchId} made no progress for ${minutes.toString()} minutes; cancelling it`);
+            await cancelBatch(run.apiKey, batch);
+            return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+    }
+}
+/** Every item of a batch, read from the report page by page. */
+async function listBatchItems(apiKey, batchId) {
+    const items = [];
+    for (;;) {
+        const report = await getStyleAgentBatch(apiKey, batchId, {
+            itemLimit: BATCH_LIMITS.REPORT_PAGE_SIZE,
+            itemOffset: items.length,
+        });
+        items.push(...report.items);
+        if (report.items.length === 0 || items.length >= report.item_count)
+            return items;
+    }
+}
+/**
+ * Turn one batch item into an `AnalysisResult`. Returns `null` when the
+ * document was not analyzed (it failed, was cancelled, or its result could
+ * not be read) and throws on fatal API errors (401/403/5xx).
+ */
+async function fetchResult(run, item, filePath) {
+    if (item.status !== "completed") {
+        const category = item.error_category ? ` (${item.error_category} error)` : "";
+        error(`${filePath} was not analyzed: check ${item.status}${category}`);
+        return null;
+    }
+    try {
+        const workflow = await getStyleAgentWorkflow(run.apiKey, item.workflow_id);
+        if (workflow.status !== "completed") {
+            error(`Workflow ${item.workflow_id} for ${filePath} ended with status: ${workflow.status}`);
+            return null;
+        }
+        // Read again rather than kept from submission: holding every document of
+        // a large batch in memory is not worth saving one local read.
+        const content = await run.readFileContent(filePath);
+        if (content === null)
+            return null;
+        return toAnalysisResult(filePath, content, workflow);
+    }
+    catch (error$1) {
+        error(`Failed to read the result for ${filePath}: ${String(error$1)}`);
+        if (isFatalApiError(error$1))
+            throw error$1;
         return null;
     }
 }
 /**
- * Analyze multiple files concurrently. Fatal API errors (401/403/5xx)
- * short-circuit the whole run: the first fatal error is captured, queued
- * tasks bail without making more API calls, and the error is rethrown so
- * the action surfaces it as a top-level failure. Per-file non-fatal failures
- * are logged and dropped from the result list.
+ * Read every batch's items and fetch the result of each completed document.
+ * Items are matched to files by `document_ref`, which we set to the path.
  *
  * Note: `processWithConcurrency` uses `Promise.allSettled` internally, which
- * would swallow a raw `throw` from the processor. We catch the throw here,
- * set a shared abort flag, and let `processWithConcurrency` settle — then
- * rethrow once.
+ * would swallow a raw `throw` from the processor. The first fatal error is
+ * kept, queued fetches bail without calling the API, and it is rethrown once
+ * everything has settled.
+ */
+async function collectResults(run) {
+    const documents = [];
+    const reported = new Set();
+    for (const batch of run.batches) {
+        for (const item of await listBatchItems(run.apiKey, batch.batchId)) {
+            const filePath = item.document_ref;
+            if (!filePath || !run.submitted.has(filePath) || reported.has(filePath))
+                continue;
+            reported.add(filePath);
+            documents.push({ item, filePath });
+        }
+    }
+    for (const filePath of run.submitted) {
+        if (!reported.has(filePath)) {
+            error(`${filePath} was not analyzed: it is missing from the batch report`);
+        }
+    }
+    const fatal = {};
+    const fetched = await processWithConcurrency(documents, async ({ item, filePath }) => {
+        if (fatal.error)
+            return null;
+        try {
+            return await fetchResult(run, item, filePath);
+        }
+        catch (error) {
+            // First fatal error wins; later ones are ignored.
+            if (isFatalApiError(error))
+                fatal.error ??= error;
+            return null;
+        }
+    }, MAX_CONCURRENT_RESULT_FETCHES);
+    if (fatal.error)
+        throw fatal.error;
+    const results = new Map();
+    for (const result of fetched) {
+        if (result !== null)
+            results.set(result.filePath, result);
+    }
+    return results;
+}
+/**
+ * Cancel this run's batches when the job itself is cancelled, for example
+ * when a newer commit supersedes it under `cancel-in-progress`. Otherwise the
+ * documents of a dead job would stay queued against the organization's batch
+ * capacity. Returns a function that removes the handlers again.
+ */
+function cancelBatchesOnSignal(run) {
+    const onSignal = (signal) => {
+        warning(`Received ${signal}; cancelling the running batches`);
+        void cancelRunningBatches(run).finally(() => process.exit(1));
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    return () => {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+    };
+}
+/**
+ * Analyze files through the style agent batch API. Returns one result per
+ * analyzed file, in the order of `files`.
+ *
+ * Fatal API errors (401/403/5xx) abort the whole run: the batches still
+ * running are cancelled and the error is rethrown so the action surfaces it
+ * as a top-level failure. A file that cannot be sent, or whose check does not
+ * complete, is logged and left out of the result list.
  */
 async function analyzeFiles(apiKey, files, options, readFileContent) {
     if (files.length === 0)
         return [];
-    info(`🚀 Analyzing ${files.length.toString()} file(s) with up to ${MAX_CONCURRENT_FILES.toString()} in flight`);
-    let fatalError = null;
-    const results = await processWithConcurrency(files, async (filePath) => {
-        // Already aborted by a peer task → skip without doing any work.
-        if (fatalError)
-            return null;
-        const content = await readFileContent(filePath);
-        if (content === null)
-            return null;
-        try {
-            return await analyzeFile(apiKey, filePath, content, options);
+    info(`🚀 Analyzing ${files.length.toString()} file(s) through the style agent batch API`);
+    const run = {
+        apiKey,
+        options,
+        readFileContent,
+        batches: [],
+        submitted: new Set(),
+    };
+    const removeSignalHandlers = cancelBatchesOnSignal(run);
+    try {
+        await submitFiles(run, [...new Set(files)]);
+        for (const batch of run.batches) {
+            await waitForBatch(run, batch);
         }
-        catch (error) {
-            if (isFatalApiError(error)) {
-                // First fatal error wins; later ones are silently ignored.
-                fatalError ??= error;
-            }
-            return null;
-        }
-    }, MAX_CONCURRENT_FILES);
-    if (fatalError !== null) {
-        if (fatalError instanceof Error)
-            throw fatalError;
-        let detail = "(unstringifiable error)";
-        try {
-            detail = JSON.stringify(fatalError);
-        }
-        catch {
-            // Keep fallback. Circular refs / BigInt values can throw here.
-        }
-        throw new Error(`Fatal API error: ${detail}`);
+        const results = await collectResults(run);
+        return files.flatMap((filePath) => results.get(filePath) ?? []);
     }
-    return results.filter((r) => r !== null);
+    catch (error) {
+        await cancelRunningBatches(run);
+        throw error;
+    }
+    finally {
+        removeSignalHandlers();
+    }
 }
 
 /**

@@ -4,6 +4,9 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as core from "./mocks/core.js";
+import { createBatchApiMocks, installFakeBatchApi } from "./test-helpers/fake-batch-api.js";
+
+const batchApi = createBatchApiMocks();
 
 vi.mock("@actions/core", () => core);
 
@@ -60,17 +63,7 @@ vi.mock("../src/services/markup-api-client.js", () => ({
     ]),
   ),
   assertStyleAgentEnabled: vi.fn(),
-  runStyleAgent: vi.fn(() =>
-    Promise.resolve({ workflow_id: "agw_1", status: "running", started_at: "2026-01-01" }),
-  ),
-  pollUntilDone: vi.fn(() =>
-    Promise.resolve({
-      workflow_id: "agw_1",
-      status: "completed",
-      started_at: "2026-01-01",
-      result: { issues: [] },
-    }),
-  ),
+  ...batchApi,
   isFatalApiError: () => false,
   MarkupApiError: class extends Error {},
 }));
@@ -82,6 +75,7 @@ vi.mock("fs/promises", () => ({
 const { run } = await import("../src/main.js");
 
 beforeEach(() => {
+  installFakeBatchApi(batchApi);
   core.getInput.mockImplementation((name: string) => {
     switch (name) {
       case "markup_ai_api_key":

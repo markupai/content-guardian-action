@@ -1,26 +1,20 @@
 /**
- * Direct client for the Markup AI agentic API.
+ * Direct client for the Markup AI API.
  *
- * Replaces `@markupai/toolkit`. Calls `https://api.markup.ai/` via `fetch`,
- * runs the style agent (workflow id ag_vYCPHsSQnnJj) and polls workflow
- * status until terminal.
+ * Replaces `@markupai/toolkit`. Calls `https://api.markup.ai/` via `fetch`:
+ * the style agent's config and style guides, its batch endpoints
+ * (`/style-agent/batch`), and the per-document workflow result.
  */
 
 import * as core from "@actions/core";
-import {
-  API_BASE_URL,
-  INTEGRATION_ID,
-  POLL_INTERVAL_MS,
-  POLL_TIMEOUT_MS,
-  STYLE_AGENT_ID,
-  ERROR_MESSAGES,
-} from "../constants/index.js";
+import { API_BASE_URL, INTEGRATION_ID, ERROR_MESSAGES } from "../constants/index.js";
 import type {
-  AgentRunRequest,
-  AgentRunResponse,
+  BatchAcceptedResponse,
+  BatchItemsRequest,
+  BatchReportResponse,
   OrganizationConfigResponse,
   StyleGuide,
-  WorkflowStatus,
+  WorkflowStatusResponse,
 } from "../types/index.js";
 
 export class MarkupApiError extends Error {
@@ -42,6 +36,8 @@ interface RequestOptions {
   path: string;
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
+  /** Extra request headers, e.g. `Idempotency-Key`. */
+  headers?: Record<string, string>;
 }
 
 function buildUrl(path: string, query?: RequestOptions["query"]): string {
@@ -76,6 +72,7 @@ interface RequestResult<T> {
 async function request<T>(apiKey: string, options: RequestOptions): Promise<RequestResult<T>> {
   const url = buildUrl(options.path, options.query);
   const headers: Record<string, string> = {
+    ...options.headers,
     Authorization: `Bearer ${apiKey}`,
     "x-integration-id": INTEGRATION_ID,
     Accept: "application/json",
@@ -247,60 +244,88 @@ export async function listStyleGuides(apiKey: string): Promise<StyleGuide[]> {
   return styleGuides.filter((sg) => sg.enabled);
 }
 
-export async function runStyleAgent(
+/**
+ * Create a batch from up to 20 documents and start checking them. The
+ * `Idempotency-Key` makes the retry in `requestWithRetry` safe: the same key
+ * and payload replay the original 202 instead of creating a second batch.
+ */
+export async function createStyleAgentBatch(
   apiKey: string,
-  body: AgentRunRequest,
-): Promise<AgentRunResponse> {
-  return requestWithRetry<AgentRunResponse>(apiKey, {
+  body: BatchItemsRequest,
+  idempotencyKey: string,
+): Promise<BatchAcceptedResponse> {
+  return requestWithRetry<BatchAcceptedResponse>(apiKey, {
     method: "POST",
-    path: `agents/${STYLE_AGENT_ID}/run`,
-    query: { wait: false },
+    path: "style-agent/batch",
+    headers: { "Idempotency-Key": idempotencyKey },
     body,
   });
 }
 
-export async function getWorkflowStatus(
+/**
+ * Append up to 20 more documents to a batch that is still processing.
+ * Rejected with 409 once the batch is sealed.
+ */
+export async function appendStyleAgentBatchItems(
   apiKey: string,
-  workflowId: string,
-): Promise<AgentRunResponse> {
-  return requestWithRetry<AgentRunResponse>(apiKey, {
-    method: "GET",
-    path: `agents/workflows/${encodeURIComponent(workflowId)}`,
+  batchId: string,
+  body: BatchItemsRequest,
+  idempotencyKey: string,
+): Promise<BatchAcceptedResponse> {
+  return requestWithRetry<BatchAcceptedResponse>(apiKey, {
+    method: "POST",
+    path: `style-agent/batch/${encodeURIComponent(batchId)}/items`,
+    headers: { "Idempotency-Key": idempotencyKey },
+    body,
   });
 }
 
-const TERMINAL_STATUSES: ReadonlySet<WorkflowStatus> = new Set([
-  "completed",
-  "failed",
-  "timed_out",
-  "cancelled",
-]);
-
-export interface PollOptions {
-  intervalMs?: number;
-  timeoutMs?: number;
+export interface BatchReportPage {
+  /** Items to return, 1–100. */
+  itemLimit: number;
+  itemOffset?: number;
 }
 
-export async function pollUntilDone(
+/** Live report of a batch: status, counts, and one page of its items. */
+export async function getStyleAgentBatch(
+  apiKey: string,
+  batchId: string,
+  { itemLimit, itemOffset = 0 }: BatchReportPage,
+): Promise<BatchReportResponse> {
+  return requestWithRetry<BatchReportResponse>(apiKey, {
+    method: "GET",
+    path: `style-agent/batch/${encodeURIComponent(batchId)}`,
+    query: { item_limit: itemLimit, item_offset: itemOffset },
+  });
+}
+
+/**
+ * Cancel a batch. Documents that already finished keep their results.
+ * Rejected with 409 when every document has already finished.
+ */
+export async function cancelStyleAgentBatch(
+  apiKey: string,
+  batchId: string,
+): Promise<BatchReportResponse> {
+  return requestWithRetry<BatchReportResponse>(apiKey, {
+    method: "POST",
+    path: `style-agent/batch/${encodeURIComponent(batchId)}/cancel`,
+    query: { item_limit: 1 },
+  });
+}
+
+/** Status and result of one document's check. */
+export async function getStyleAgentWorkflow(
   apiKey: string,
   workflowId: string,
-  { intervalMs = POLL_INTERVAL_MS, timeoutMs = POLL_TIMEOUT_MS }: PollOptions = {},
-): Promise<AgentRunResponse> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const status = await getWorkflowStatus(apiKey, workflowId);
-    if (TERMINAL_STATUSES.has(status.status)) {
-      return status;
-    }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      throw new Error(`Workflow ${workflowId} polling timed out after ${timeoutMs.toString()}ms`);
-    }
-    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
-  }
+): Promise<WorkflowStatusResponse> {
+  return requestWithRetry<WorkflowStatusResponse>(apiKey, {
+    method: "GET",
+    path: `style-agent/workflows/${encodeURIComponent(workflowId)}`,
+  });
 }
 
-export function isFatalApiError(error: unknown): boolean {
+export function isFatalApiError(error: unknown): error is MarkupApiError {
   if (!(error instanceof MarkupApiError)) {
     return false;
   }

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 
 vi.mock("@actions/core", () => ({
   info: vi.fn(),
@@ -9,16 +9,21 @@ vi.mock("@actions/core", () => ({
 
 import {
   MarkupApiError,
+  appendStyleAgentBatchItems,
   assertStyleAgentEnabled,
+  cancelStyleAgentBatch,
+  createStyleAgentBatch,
+  getStyleAgentBatch,
   getStyleAgentConfig,
-  getWorkflowStatus,
+  getStyleAgentWorkflow,
   isFatalApiError,
   listStyleGuides,
-  pollUntilDone,
-  runStyleAgent,
 } from "../../src/services/markup-api-client.js";
-import { STYLE_AGENT_ID } from "../../src/constants/index.js";
-import type { OrganizationConfigResponse, StyleGuide } from "../../src/types/index.js";
+import type {
+  BatchItemsRequest,
+  OrganizationConfigResponse,
+  StyleGuide,
+} from "../../src/types/index.js";
 
 type FetchResp = {
   ok: boolean;
@@ -258,70 +263,113 @@ describe("assertStyleAgentEnabled", () => {
   });
 });
 
-describe("runStyleAgent", () => {
-  it("posts to hardcoded style agent id with wait=false", async () => {
-    fetchMock.mockResolvedValueOnce(
-      makeResp({
-        workflow_id: "agw_1",
-        status: "running",
-        started_at: "2026-01-01T00:00:00Z",
-      }),
-    );
-    const resp = await runStyleAgent("k", { text: "hi", style_guide_id: "sg_x" });
-    expect(resp.workflow_id).toBe("agw_1");
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe(`https://api.markup.ai/agents/${STYLE_AGENT_ID}/run?wait=false`);
+describe("style agent batch endpoints", () => {
+  const body: BatchItemsRequest = {
+    items: [{ text: "hi", document_name: "a.md", document_ref: "docs/a.md" }],
+    defaults: { style_guide_id: "sg_x" },
+  };
+  const accepted = {
+    batch_id: "agbw_1",
+    status: "running",
+    item_count: 1,
+    created_at: "2026-01-01T00:00:00Z",
+    items: [{ item_id: "i1", document_ref: "docs/a.md", workflow_id: "agw_1", status: "pending" }],
+  };
+  const report = {
+    batch_id: "agbw_1",
+    status: "running",
+    sealed: false,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    item_count: 1,
+    counts: { total: 1, pending: 1, running: 0, completed: 0, failed: 0, cancelled: 0 },
+    items: [],
+  };
+
+  function lastCall(): { url: string; init: RequestInit; headers: Record<string, string> } {
+    const [url, init] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
+    return { url, init, headers: init.headers as Record<string, string> };
+  }
+
+  it("creates a batch with the documents and an idempotency key", async () => {
+    fetchMock.mockResolvedValueOnce(makeResp(accepted, { status: 202 }));
+    const resp = await createStyleAgentBatch("k", body, "key-1");
+    expect(resp.batch_id).toBe("agbw_1");
+    const { url, init, headers } = lastCall();
+    expect(url).toBe("https://api.markup.ai/style-agent/batch");
     expect(init.method).toBe("POST");
-    expect(JSON.parse(init.body as string)).toEqual({ text: "hi", style_guide_id: "sg_x" });
-  });
-});
-
-describe("pollUntilDone", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
-  afterEach(() => {
-    vi.useRealTimers();
+    expect(JSON.parse(init.body as string)).toEqual(body);
+    expect(headers["Idempotency-Key"]).toBe("key-1");
+    expect(headers.Authorization).toBe("Bearer k");
+    expect(headers["x-integration-id"]).toBe("markupai-content-guardian-action");
   });
 
-  it("returns once the workflow status is terminal", async () => {
+  it("sends the same idempotency key when a create is retried after a 5xx", async () => {
     fetchMock
-      .mockResolvedValueOnce(
-        makeResp({ workflow_id: "w", status: "running", started_at: "2026-01-01" }),
-      )
-      .mockResolvedValueOnce(
-        makeResp({ workflow_id: "w", status: "completed", started_at: "2026-01-01" }),
-      );
-
-    const promise = pollUntilDone("k", "w", { intervalMs: 10, timeoutMs: 1000 });
-    // First poll runs immediately and returns "running"; advance time for the sleep.
-    await vi.advanceTimersByTimeAsync(0);
-    await vi.advanceTimersByTimeAsync(10);
-    const result = await promise;
-    expect(result.status).toBe("completed");
+      .mockResolvedValueOnce(makeResp({ detail: "boom" }, { ok: false, status: 502 }))
+      .mockResolvedValueOnce(makeResp(accepted, { status: 202 }));
+    await createStyleAgentBatch("k", body, "key-1");
     expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("times out if it never becomes terminal", async () => {
-    fetchMock.mockResolvedValue(
-      makeResp({ workflow_id: "w", status: "running", started_at: "2026-01-01" }),
+    const keys = fetchMock.mock.calls.map(
+      ([, init]) => ((init as RequestInit).headers as Record<string, string>)["Idempotency-Key"],
     );
-    const promise = pollUntilDone("k", "w", { intervalMs: 5, timeoutMs: 20 });
-    // Attach the rejection handler immediately so it's never an unhandled rejection.
-    const assertion = expect(promise).rejects.toThrow(/polling timed out/);
-    await vi.advanceTimersByTimeAsync(50);
-    await assertion;
+    expect(keys).toEqual(["key-1", "key-1"]);
   });
-});
 
-describe("getWorkflowStatus", () => {
-  it("URL-encodes the workflow id", async () => {
+  it("appends documents to a batch, URL-encoding its id", async () => {
+    fetchMock.mockResolvedValueOnce(makeResp(accepted, { status: 202 }));
+    await appendStyleAgentBatchItems("k", "agbw/1", body, "key-2");
+    const { url, init, headers } = lastCall();
+    expect(url).toBe("https://api.markup.ai/style-agent/batch/agbw%2F1/items");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual(body);
+    expect(headers["Idempotency-Key"]).toBe("key-2");
+  });
+
+  it("surfaces a 409 from append without retrying", async () => {
+    fetchMock.mockResolvedValueOnce(makeResp({ detail: "sealed" }, { ok: false, status: 409 }));
+    await expect(appendStyleAgentBatchItems("k", "agbw_1", body, "key-3")).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads one page of the batch report", async () => {
+    fetchMock.mockResolvedValueOnce(makeResp(report));
+    const resp = await getStyleAgentBatch("k", "agbw_1", { itemLimit: 100, itemOffset: 200 });
+    expect(resp.counts.pending).toBe(1);
+    const { url, init } = lastCall();
+    expect(url).toBe(
+      "https://api.markup.ai/style-agent/batch/agbw_1?item_limit=100&item_offset=200",
+    );
+    expect(init.method).toBe("GET");
+  });
+
+  it("reads the batch report from the first item by default", async () => {
+    fetchMock.mockResolvedValueOnce(makeResp(report));
+    await getStyleAgentBatch("k", "agbw_1", { itemLimit: 1 });
+    expect(lastCall().url).toBe(
+      "https://api.markup.ai/style-agent/batch/agbw_1?item_limit=1&item_offset=0",
+    );
+  });
+
+  it("cancels a batch", async () => {
+    fetchMock.mockResolvedValueOnce(makeResp({ ...report, status: "cancelled" }, { status: 202 }));
+    const resp = await cancelStyleAgentBatch("k", "agbw_1");
+    expect(resp.status).toBe("cancelled");
+    const { url, init } = lastCall();
+    expect(url).toBe("https://api.markup.ai/style-agent/batch/agbw_1/cancel?item_limit=1");
+    expect(init.method).toBe("POST");
+    expect(init.body).toBeUndefined();
+  });
+
+  it("fetches a document's workflow, URL-encoding its id", async () => {
     fetchMock.mockResolvedValueOnce(
       makeResp({ workflow_id: "w/1", status: "completed", started_at: "2026-01-01" }),
     );
-    await getWorkflowStatus("k", "w/1");
-    const [url] = fetchMock.mock.calls[0] as [string];
-    expect(url).toBe("https://api.markup.ai/agents/workflows/w%2F1");
+    const resp = await getStyleAgentWorkflow("k", "w/1");
+    expect(resp.status).toBe("completed");
+    expect(lastCall().url).toBe("https://api.markup.ai/style-agent/workflows/w%2F1");
   });
 });
 
