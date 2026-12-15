@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A GitHub Action (`markupai/content-guardian-action`) that analyzes content files (DITA, HTML, Markdown, plain text, XML) on commits/PRs against Markup AI's style agent. The Action's behavior is event-driven — it adapts what it reads, what it reports, and how it surfaces results based on the GitHub event type (`push`, `pull_request`, `workflow_dispatch`, `schedule`).
 
-**v2 is a direct-API rewrite.** The action no longer depends on `@markupai/toolkit`; it calls `https://api.markup.ai/` directly via `fetch`, runs the style agent's `/run` endpoint per file, and polls workflow status until terminal. Inputs were collapsed: v1's `dialect` + `tone` + `style-guide` became a single `style_guide` input that accepts a style guide ID or display name. `style_guide` is the public input name; it resolves to the style agent's `style_guide_id`.
+**v2 is a direct-API rewrite.** The action no longer depends on `@markupai/toolkit`; it calls `https://api.markup.ai/` directly via `fetch`, submits the files to the style agent batch API (`/style-agent/batch`), polls the batch report until the batch stops running, and fetches each document's result. Inputs were collapsed: v1's `dialect` + `tone` + `style-guide` became a single `style_guide` input that accepts a style guide ID or display name. `style_guide` is the public input name; it resolves to the style agent's `style_guide_id`.
 
 Runtime: Node 24 (see `.node-version`, `engines.node`). The published action runs `dist/index.js` (see `action.yml`).
 
@@ -53,7 +53,11 @@ The runner is a linear pipeline:
    - `workflow_dispatch` / `schedule` → all repo files at `ref`
    - Unknown event types fall back to the push strategy with a warning.
 4. **Filter** to supported extensions (`SUPPORTED_EXTENSIONS` in `src/constants/index.ts`): `.dita .htm .html .markdown .md .mdown .mdx .mkd .text .txt .xml`.
-5. **Analysis** (`src/services/api-service.ts`) — per file: read content, `POST /agents/ag_vYCPHsSQnnJj/run?wait=false` with `{ text, document_name, document_ref, style_guide_id }`, then poll `GET /agents/workflows/{id}` every 2s (5-minute timeout). Files are processed with a concurrency cap of 5 (`MAX_CONCURRENT_FILES`). The style agent ID is hardcoded — it's a stable platform identifier, not customer-scoped.
+5. **Analysis** (`src/services/api-service.ts::analyzeFiles`) — through the style agent batch API:
+   - **Submit**: read the files and send them in requests of up to 20 (`BATCH_LIMITS`) — `POST /style-agent/batch` for the first, `POST /style-agent/batch/{id}/items` for the rest — as `{ text, document_name, document_ref }` items with `defaults.style_guide_id`. `document_ref` is the file path and is how results are matched back to files. Files that are empty, longer than 100,000 characters, or whose path exceeds 512 characters are skipped with a warning before sending, because one invalid item fails its whole request. A request rejected with 413/422 is split in half and retried down to a single file. A 409 on append (batch sealed) or a batch at 5,100 documents starts a new batch.
+   - **Wait**: poll `GET /style-agent/batch/{id}?item_limit=1` every 2s for the counts. A batch whose counts don't change for 5 minutes (`BATCH_STALL_TIMEOUT_MS`) is cancelled and what it finished is kept. 5xx/429/network errors while polling are retried inside that window.
+   - **Collect**: page through the report (100 items per page), then fetch each completed document's result from `GET /style-agent/workflows/{workflow_id}` (5 at a time, `MAX_CONCURRENT_RESULT_FETCHES`). Failed or cancelled items are logged and dropped.
+   - **Cancel**: the batch is cancelled (`POST /style-agent/batch/{id}/cancel`) on a fatal error, on the stall timeout, and on SIGINT/SIGTERM when the job itself is cancelled.
 6. **Post-analysis** (`src/services/post-analysis-service.ts`) — dispatch on event type:
    - `push` → `updateCommitStatus` (gated by `addCommitStatus`).
    - `pull_request` → `createOrUpdatePRComment` always; `createPRReviewComments` only if `addReviewComments`.
@@ -72,7 +76,7 @@ In both modes the `outputs.results` JSON contains the full per-file `AnalysisRes
 
 ## API client (`src/services/markup-api-client.ts`)
 
-Thin fetch-based wrapper. Single `request<T>()` helper sets `Authorization: Bearer <key>` and `x-integration-id: markupai-content-guardian-action`, JSON-decodes the body, and throws `MarkupApiError(status, requestId, body)` on non-2xx. Retries once on 5xx and on raw network errors; never retries on 4xx. `isFatalApiError()` returns true for 401 / 403 / 5xx — these abort the whole run from `api-service.analyzeFile`, while non-fatal failures (timeouts, individual workflow `failed` status) just drop that file from the result list.
+Thin fetch-based wrapper. Single `request<T>()` helper sets `Authorization: Bearer <key>` and `x-integration-id: markupai-content-guardian-action`, JSON-decodes the body, and throws `MarkupApiError(status, requestId, body)` on non-2xx. Retries once on 5xx and on raw network errors; never retries on 4xx. Batch create/append requests carry an `Idempotency-Key` header, so that retry cannot submit the documents twice. `isFatalApiError()` returns true for 401 / 403 / 5xx — these abort the whole run from `api-service.analyzeFiles`, while non-fatal failures (a rejected request, an individual document's `failed` status) just drop those files from the result list.
 
 ## Services and where to extend
 
@@ -82,8 +86,8 @@ Thin fetch-based wrapper. Single `request<T>()` helper sets `Authorization: Bear
 - `src/services/style-guide-resolver.ts` — maps user input (id or display_name) to an enabled `StyleGuide`.
 - `src/utils/issue-utils.ts` — `computeIssueCounts`, `classifyRisk`, `aggregateCounts`, `aggregateRisk` and the `RISK_EMOJI` / `RISK_LABEL` maps.
 - `src/utils/score-utils.ts` — numeric-mode helpers only (`getQualityStatus`, `calculateScoreSummary`).
-- `src/constants/index.ts` is the single source for input names, env var names, event types, extensions, API URL, integration ID, and the hardcoded `STYLE_AGENT_ID`.
-- `src/types/index.ts` defines our own types — `AgentRunRequest/Response`, `WorkflowStatus`, `OrganizationConfigResponse`, `StyleGuide`, `StyleScores`, `StyleAnalysis`, `AnalysisIssue`, `IssueCounts`, `RiskLevel`, `AnalysisResult`, `ActionConfig`, `AnalysisOptions`.
+- `src/constants/index.ts` is the single source for input names, env var names, event types, extensions, API URL, integration ID, and the batch API limits (`BATCH_LIMITS`).
+- `src/types/index.ts` defines our own types — `BatchItemsRequest`, `BatchAcceptedResponse`, `BatchReportResponse`, `BatchItemResponse`, `WorkflowStatusResponse`, `WorkflowStatus`, `OrganizationConfigResponse`, `StyleGuide`, `StyleScores`, `StyleAnalysis`, `AnalysisIssue`, `IssueCounts`, `RiskLevel`, `AnalysisResult`, `ActionConfig`, `AnalysisOptions`.
 
 ## Local development
 
@@ -91,4 +95,4 @@ Thin fetch-based wrapper. Single `request<T>()` helper sets `Authorization: Bear
 
 ## Tests
 
-Vitest with `clearMocks: true`. `test/` mirrors `src/` (services, strategies, utils, config). `test/integration.test.ts` covers the runner end-to-end with mocked Markup AI client + GitHub API. `test/live-smoke.test.ts` exercises the real API — gated on `MARKUP_AI_LIVE_KEY` so it's auto-skipped without a key. Coverage uses v8 and is wired to SonarQube in CI (`sonar-project.properties`).
+Vitest with `clearMocks: true`. `test/` mirrors `src/` (services, strategies, utils, config). `test/integration.test.ts` covers the runner end-to-end with mocked Markup AI client + GitHub API. `test/test-helpers/fake-batch-api.ts` is an in-memory fake of the batch endpoints, installed on the mocked client functions. `test/live-smoke.test.ts` exercises the real API — gated on `MARKUP_AI_LIVE_KEY` so it's auto-skipped without a key. Coverage uses v8 and is wired to SonarQube in CI (`sonar-project.properties`).

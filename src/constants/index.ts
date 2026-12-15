@@ -19,16 +19,29 @@ export const SUPPORTED_EXTENSIONS = [
 export const API_BASE_URL = "https://api.markup.ai/";
 export const INTEGRATION_ID = "markupai-content-guardian-action";
 
-/** Style agent ID — stable platform identifier, not customer-scoped. */
-export const STYLE_AGENT_ID = "ag_vYCPHsSQnnJj";
+/** Limits of the style agent batch API (`POST /style-agent/batch`). */
+export const BATCH_LIMITS = {
+  /** Documents accepted by one create or append request. */
+  ITEMS_PER_REQUEST: 20,
+  /** Documents one batch holds before it seals. */
+  ITEMS_PER_BATCH: 5_100,
+  /** Longest `text` of one document, in Unicode code points. */
+  TEXT_LENGTH: 100_000,
+  /** Longest `document_ref` of one document. */
+  DOCUMENT_REF_LENGTH: 512,
+  /** Most items one page of the batch report returns. */
+  REPORT_PAGE_SIZE: 100,
+} as const;
 
-/** Workflow polling */
+/** How often the batch report is polled. */
 export const POLL_INTERVAL_MS = 2_000;
-export const POLL_TIMEOUT_MS = 300_000;
 
-/** Files analyzed concurrently. Kept low because the style agent's `/run`
- * endpoint is rate limited (10 RPM by default). */
-export const MAX_CONCURRENT_FILES = 3;
+/** A batch whose counts have not changed for this long is cancelled, and the
+ * documents it finished are kept. */
+export const BATCH_STALL_TIMEOUT_MS = 300_000;
+
+/** Results fetched concurrently once a batch has finished. */
+export const MAX_CONCURRENT_RESULT_FETCHES = 5;
 
 /** Hard cap on the number of inline review comments the action will post on
  * one PR run. Above this, the PR summary surfaces a "N more" indicator. */

@@ -52,8 +52,6 @@ vi.mock("../src/services/markup-api-client.js", () => ({
       { id: "sg_1", display_name: "Marketing Voice", is_default: true, enabled: true },
     ]),
   ),
-  runStyleAgent: vi.fn(),
-  pollUntilDone: vi.fn(),
   isFatalApiError: () => false,
   MarkupApiError: class extends Error {},
 }));

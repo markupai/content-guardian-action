@@ -5,6 +5,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as core from "./mocks/core.js";
+import { createBatchApiMocks, installFakeBatchApi } from "./test-helpers/fake-batch-api.js";
 import type { AnalysisResult } from "../src/types/index.js";
 
 vi.mock("@actions/core", () => core);
@@ -72,34 +73,13 @@ const listStyleGuides = vi.fn(() =>
     { id: "sg_1", display_name: "Marketing Voice", is_default: true, enabled: true },
   ]),
 );
-const runStyleAgent = vi.fn(() =>
-  Promise.resolve({ workflow_id: "agw_1", status: "running", started_at: "2026-01-01" }),
-);
-const pollUntilDone = vi.fn(() =>
-  Promise.resolve({
-    workflow_id: "agw_1",
-    status: "completed" as const,
-    started_at: "2026-01-01",
-    result: {
-      quality: { score: 87 },
-      issues: [
-        {
-          severity: "low" as const,
-          explanation: "x",
-          category: "grammar",
-          position: { start: 0, end: 4, text: "Test" },
-        },
-      ],
-    },
-  }),
-);
+const batchApi = createBatchApiMocks();
 const assertStyleAgentEnabled = vi.fn();
 
 vi.mock("../src/services/markup-api-client.js", () => ({
   getStyleAgentConfig,
   listStyleGuides,
-  runStyleAgent,
-  pollUntilDone,
+  ...batchApi,
   assertStyleAgentEnabled,
   isFatalApiError: () => false,
   MarkupApiError: class extends Error {},
@@ -129,6 +109,17 @@ function applyDefaultInputs() {
 describe("Integration", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    installFakeBatchApi(batchApi).resultFor = () => ({
+      quality: { score: 87 },
+      issues: [
+        {
+          severity: "low",
+          explanation: "x",
+          category: "grammar",
+          position: { start: 0, end: 4, text: "Test" },
+        },
+      ],
+    });
     applyDefaultInputs();
     process.env.GITHUB_TOKEN = "gh-tok";
   });
@@ -148,8 +139,15 @@ describe("Integration", () => {
     const resultsCall = core.setOutput.mock.calls.find(([k]) => k === "results");
     expect(resultsCall).toBeDefined();
     const results = JSON.parse((resultsCall as unknown as [string, string])[1]) as AnalysisResult[];
-    expect(results).toHaveLength(2);
+    expect(results.map((r) => r.filePath)).toEqual(["README.md", "docs.txt"]);
     expect(results[0].scores?.score).toBe(87);
+
+    // Both files travel in one batch request instead of one run each.
+    expect(batchApi.createStyleAgentBatch).toHaveBeenCalledTimes(1);
+    expect(batchApi.createStyleAgentBatch.mock.calls[0][1].items).toEqual([
+      { text: "Test content", document_name: "README.md", document_ref: "README.md" },
+      { text: "Test content", document_name: "docs.txt", document_ref: "docs.txt" },
+    ]);
   });
 
   it("fails when the API key input is missing", async () => {
@@ -169,17 +167,19 @@ describe("Integration", () => {
     await run();
     // Default style guide in the test fixture (`listStyleGuides` mock) is
     // sg_1 (is_default: true). The action should resolve to it and run.
-    expect(runStyleAgent).toHaveBeenCalledWith(
+    expect(batchApi.createStyleAgentBatch).toHaveBeenCalledWith(
       "k",
-      expect.objectContaining({ style_guide_id: "sg_1" }),
+      expect.objectContaining({ defaults: { style_guide_id: "sg_1" } }),
+      expect.any(String),
     );
   });
 
   it("resolves the style guide by display name", async () => {
     await run();
-    expect(runStyleAgent).toHaveBeenCalledWith(
+    expect(batchApi.createStyleAgentBatch).toHaveBeenCalledWith(
       "test-key",
-      expect.objectContaining({ style_guide_id: "sg_1" }),
+      expect.objectContaining({ defaults: { style_guide_id: "sg_1" } }),
+      expect.any(String),
     );
   });
 
